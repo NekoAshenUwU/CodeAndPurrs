@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BRAND_ORDER, MODEL_GROUPS } from '../data/models';
+import { BRAND_ORDER, MODEL_GROUPS, getModel } from '../data/models';
 import { loadMemories } from '../services/memory';
 import { loadDiary as fetchDiary, saveDiary as pushDiary } from '../services/diary';
 import {
   brandOfModel,
+  GPT_DEFAULT_NAME,
   loadChatAvatar,
   loadChatUserAvatar,
   loadChatBg,
@@ -12,7 +13,6 @@ import {
   loadInstructions,
   loadPersonas,
   loadProfile,
-  saveChatAvatar,
   saveChatUserAvatar,
   saveChatBg,
   saveDefaultModel,
@@ -21,6 +21,15 @@ import {
   saveProfile,
   type Persona,
 } from '../services/purrConfig';
+import {
+  NEKO_DISPLAY_NAME,
+  NEKO_SPEAKER_ID,
+  defaultSpeakerName,
+  loadSpeakerOverrides,
+  modelSpeaker,
+  saveSpeakerOverride,
+  type SpeakerOverride,
+} from '../services/purrSpeakers';
 
 // 把上传的图压成不太大的 dataURL（jpeg 0.82），省 localStorage。头像传小一点的 max。
 function compressImage(file: File, max = 1280): Promise<string> {
@@ -63,7 +72,11 @@ export function SwitchCorePage() {
   const memCount = loadMemories().length; // 记忆罐头总览数
   const [chatBg, setChatBg] = useState<string>(loadChatBg);
   const [bgBusy, setBgBusy] = useState(false);
-  const [avatar, setAvatar] = useState<string>(loadChatAvatar);
+  const [speakerOverrides, setSpeakerOverrides] = useState(loadSpeakerOverrides);
+  const [speakerModel, setSpeakerModel] = useState(() => getModel(loadDefaultModel()).id);
+  const [legacyAvatar] = useState(loadChatAvatar);
+  const { avatar } = modelSpeaker(speakerModel, speakerOverrides, legacyAvatar);
+  const [speakerError, setSpeakerError] = useState('');
   const [avBusy, setAvBusy] = useState(false);
   const [myAvatar, setMyAvatar] = useState<string>(loadChatUserAvatar);
   const [myAvBusy, setMyAvBusy] = useState(false);
@@ -161,24 +174,28 @@ export function SwitchCorePage() {
     applyBg('');
   };
 
-  const onPickAvatar = async (file: File | undefined) => {
+  const updateSpeaker = (id: string, patch: SpeakerOverride) => {
+    try {
+      const saved = saveSpeakerOverride(id, patch);
+      setSpeakerOverrides((prev) => ({ ...prev, [id]: saved }));
+      setSpeakerError('');
+    } catch (error) {
+      setSpeakerError((error as Error).message);
+    }
+  };
+
+  const onPickAvatar = async (id: string, file: File | undefined) => {
     if (!file) return;
     setAvBusy(true);
     try {
       const dataUrl = await compressImage(file, 256); // 头像小一点就够，省空间
-      saveChatAvatar(dataUrl);
-      setAvatar(dataUrl);
+      updateSpeaker(id, { avatar: dataUrl });
     } catch {
       window.alert('这张头像处理失败了，换一张试试～');
     } finally {
       setAvBusy(false);
     }
   };
-  const resetAvatar = () => {
-    saveChatAvatar('');
-    setAvatar('');
-  };
-
   const onPickMyAvatar = async (file: File | undefined) => {
     if (!file) return;
     setMyAvBusy(true);
@@ -325,7 +342,7 @@ export function SwitchCorePage() {
         <section className="switch-card">
           <h2 className="switch-card__title">每家模型的人设</h2>
           <p className="switch-card__hint">
-            按「家」设：同一家的所有模型（比如所有 Claude、所有 GPT）共用一份人设。没单独设的，用下面的「默认人设」。
+            同一家模型共用一份人设。GPT 有自己的预设人设「{GPT_DEFAULT_NAME}」。
           </p>
           <div className="switch-models switch-models--edit">
             {BRAND_ORDER.map((brand) => {
@@ -350,7 +367,7 @@ export function SwitchCorePage() {
               className="switch-input"
               value={editPersona.name}
               onChange={(e) => patchPersona({ name: e.target.value })}
-              placeholder="例：豆豆 / 喵酱 / 阿七…"
+              placeholder={editBrand === 'GPT' ? GPT_DEFAULT_NAME : '例：豆豆 / 喵酱 / 阿七…'}
               maxLength={20}
             />
           </label>
@@ -361,7 +378,7 @@ export function SwitchCorePage() {
               className="switch-textarea"
               value={editPersona.persona}
               onChange={(e) => patchPersona({ persona: e.target.value })}
-              placeholder="例：高冷毒舌但暗暗关心；说话简短带点傲娇；偶尔蹦英文…（留空就用默认人设）"
+              placeholder={editBrand === 'GPT' ? '留空使用 GPT 预设人设' : '留空使用下方默认人设'}
               rows={5}
               maxLength={6000}
             />
@@ -371,7 +388,7 @@ export function SwitchCorePage() {
 
         <section className="switch-card">
           <h2 className="switch-card__title">默认人设（兜底）</h2>
-          <p className="switch-card__hint">没单独设人设的模型，统一用这份。</p>
+          <p className="switch-card__hint">用于尚未单独设置的 DeepSeek、Gemini、Claude 和 Codex。</p>
           <textarea
             className="switch-textarea"
             value={instructions}
@@ -384,8 +401,34 @@ export function SwitchCorePage() {
         </section>
 
         <section className="switch-card">
-          <h2 className="switch-card__title">对方头像</h2>
-          <p className="switch-card__hint">传一张图当予予的头像，会显示在每条回复气泡旁边（只存在你手机里）。</p>
+          <h2 className="switch-card__title">AI 头像与显示名</h2>
+          <label className="switch-field">
+            <span className="switch-field__label">模型</span>
+            <select className="switch-input" value={speakerModel} onChange={(e) => setSpeakerModel(e.target.value)}>
+              {MODEL_GROUPS.map(({ brand, models }) => (
+                <optgroup key={brand} label={brand}>
+                  {models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
+                </optgroup>
+              ))}
+            </select>
+          </label>
+          <label className="switch-field">
+            <span className="switch-field__label">聊天显示名</span>
+            <input
+              className="switch-input"
+              maxLength={24}
+              list="purr-speaker-names"
+              placeholder={defaultSpeakerName(speakerModel)}
+              value={speakerOverrides[speakerModel]?.name ?? ''}
+              onChange={(e) => updateSpeaker(speakerModel, { name: e.target.value })}
+            />
+          </label>
+          <datalist id="purr-speaker-names">
+            <option value="Ashen" />
+            <option value="Veyron" />
+            <option value="予予" />
+          </datalist>
+          {speakerError ? <p className="switch-card__hint" role="alert">{speakerError}</p> : null}
           <div className="switch-bg switch-bg--avatar">
             <div
               className="switch-bg__preview switch-bg__preview--avatar"
@@ -401,12 +444,16 @@ export function SwitchCorePage() {
                   accept="image/*"
                   hidden
                   disabled={avBusy}
-                  onChange={(e) => onPickAvatar(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = '';
+                    void onPickAvatar(speakerModel, file);
+                  }}
                 />
               </label>
               {avatar ? (
-                <button type="button" className="switch-bg__btn is-ghost" onClick={resetAvatar}>
-                  恢复默认
+                <button type="button" className="switch-bg__btn is-ghost" disabled={avBusy} onClick={() => updateSpeaker(speakerModel, { avatar: '' })}>
+                  清除头像
                 </button>
               ) : null}
             </div>
@@ -414,8 +461,17 @@ export function SwitchCorePage() {
         </section>
 
         <section className="switch-card">
-          <h2 className="switch-card__title">我的头像</h2>
-          <p className="switch-card__hint">传一张图当你自己的头像，会显示在你发的消息气泡旁边（只存在你手机里）。</p>
+          <h2 className="switch-card__title">我的头像与显示名</h2>
+          <label className="switch-field">
+            <span className="switch-field__label">我的聊天显示名</span>
+            <input
+              className="switch-input"
+              maxLength={24}
+              placeholder={NEKO_DISPLAY_NAME}
+              value={speakerOverrides[NEKO_SPEAKER_ID]?.name ?? ''}
+              onChange={(e) => updateSpeaker(NEKO_SPEAKER_ID, { name: e.target.value })}
+            />
+          </label>
           <div className="switch-bg switch-bg--avatar">
             <div
               className="switch-bg__preview switch-bg__preview--avatar"

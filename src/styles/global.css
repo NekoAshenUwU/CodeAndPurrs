@@ -2058,7 +2058,8 @@ a {
    -webkit-text-stroke 深紫描一圈干净加粗。
    之前只用 font-weight:800 假粗对渐变文本效果太弱, 老婆截图看不到加粗;
    改用 stroke 描字体外沿——渐变仍在字内, 深紫描边把字轮廓加粗一圈, 视觉上明显更厚 */
-.think-card__brand {
+.think-card__brand,
+.purr-speaker-name {
   font-family: "Quimil", "Marcellus", serif;
   font-size: 1.05rem;
   font-weight: 700;

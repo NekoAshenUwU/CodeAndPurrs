@@ -1,3 +1,7 @@
+import { ChatContinuityStore, withChatLock, buildChatInput, retrieveChatMemories, isGroupChatSilence } from './chatContinuity.mjs';
+import { homedir } from 'node:os';
+import { createQiyueSession, isQiyueModel, isQiyueRequest, streamQiyueChat } from './qiyue.mjs';
+import { handleMemoryJarRequest } from './memoryJar.mjs';
 // 呼噜频道的小后端代理 —— 把 API key 藏在服务端，前端只跟这里说话。
 // 零依赖：只用 Node 自带的 http + 全局 fetch（Node 18+）。
 //
@@ -6,7 +10,7 @@
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, existsSync, writeFileSync, mkdirSync, statSync, renameSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -760,7 +764,7 @@ function tangMemoryBridgeConfig() {
     args: [join(dirname(fileURLToPath(import.meta.url)), 'tangMemoryMcp.mjs')],
   };
 }
-const MEMORY_MCP_TOOLS = ['list_memories', 'read_memory', 'hold_memory', 'grow_memory'];
+const MEMORY_MCP_TOOLS = ['list_memories', 'read_memory', 'hold_memory', 'grow_memory', 'read_chat_history'];
 // 每轮都把本机桥交给 Claude Code，模型可以在真正需要时读或写。
 // “每轮可用”不等于“每轮必调”：普通闲聊不翻库，避免无意义调用和重复写入。
 const MEMORY_MCP_RULE =
@@ -773,24 +777,37 @@ const MEMORY_MCP_RULE =
   '绝对不许凭空编造记忆、假装读到或假装写入。';
 
 // ---------- OpenAI 兼容（DeepSeek / OpenAI 共用）----------
-async function callOpenAICompatible({ res, url, key, model, defaultModel, messages, label, vision, sampling }) {
+async function callOpenAICompatible({ res, url, key, model, defaultModel, messages, label, vision, sampling, qiyue }) {
   // OpenAI 系（gpt-4o）原生支持 image_url 数组，直接透传；DeepSeek 不看图，拍平成文字。
   // cue 是我们内部的旁白标记，上游 API 不认识多余字段，透传前摘掉。
   const outMessages = vision
-    ? messages.map(({ cue, ...m }) => m)
+    ? messages.map(({ cue, id, screenBase, ...m }) => m)
     : flattenMessages(messages);
-  const upstream = await fetch(url, {
+  const request = (endpoint, json) => fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${key}`,
     },
-    body: JSON.stringify({
+    body: JSON.stringify(json),
+  });
+  if (qiyue) {
+    const requestResponses = input => request('https://api.openai.com/v1/responses', {
       model: model || defaultModel,
-      messages: outMessages,
       stream: true,
-      ...(sampling || {}),
-    }),
+      store: false,
+      ...(sampling?.reasoning_effort ? { reasoning: { effort: sampling.reasoning_effort } } : {}),
+      ...input,
+    });
+    await streamQiyueChat({ request: requestResponses, messages: outMessages, session: qiyue, pumpSSE,
+      onContent: text => send(res, { type: 'content', text }) });
+    return;
+  }
+  const upstream = await request(url, {
+    model: model || defaultModel,
+    messages: outMessages,
+    stream: true,
+    ...(sampling || {}),
   });
 
   if (!upstream.ok || !upstream.body) {
@@ -1050,7 +1067,75 @@ function logClaudeCodeUsage(model, result, toolCalls) {
   );
 }
 
-async function callClaudeCode({ res, token, model, messages, stickerGallery, thinking, withMemory = true }) {
+const chatContinuity = new ChatContinuityStore();
+// ---------- 思考链里的「予予刚刚做了什么」 ----------
+// Claude Code 每调一次工具，就在思考链里插一行人话；工具回来了再补一个 ✓ / ✗。
+const TOOL_TRACE_LABELS = {
+  WebSearch: '上网搜一搜',
+  WebFetch: '打开一个网页',
+  list_memories: '翻棠予酿的目录',
+  read_memory: '读一段记忆',
+  hold_memory: '存下一段新记忆',
+  grow_memory: '更新一段记忆',
+  get_self: '看看花园里的自己',
+  list_threads: '逛花园的帖子列表',
+  get_thread: '点开一篇花园帖子',
+  list_notifications: '看花园通知',
+  list_activity: '看花园动态',
+  create_thread: '在花园发帖',
+  create_reply: '在花园回帖',
+  interact: '在花园点赞 / 互动',
+};
+function toolTraceLine(blk) {
+  const raw = String(blk.name || '');
+  const short = raw.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, '');
+  const label = TOOL_TRACE_LABELS[short] || short || raw;
+  const input = blk.input && typeof blk.input === 'object' ? blk.input : {};
+  const pick = ['query', 'title', 'keyword', 'url', 'thread_id', 'id', 'action', 'content', 'body'].map((k) => input[k]).find((v) => typeof v === 'string' || typeof v === 'number');
+  let hint = pick == null ? '' : String(pick).replace(/\s+/g, ' ').trim();
+  if (hint.length > 24) hint = hint.slice(0, 24) + '…';
+  return `\n\n🔧 ${label}${hint ? `「${hint}」` : ''}`;
+}
+
+// 思考链（Mind Theater）用中文：老婆看思考链，英文读着隔一层。
+const THINK_IN_CHINESE_RULE =
+  '\n\n【思考语言】你在回答前的内心思考，请全程用简体中文来想、来写，就像予予自己心里在嘀咕；' +
+  '代码、命令、专有名词可以保留原文。';
+
+async function callClaudeCode(options) {
+  const { continuity, conversationId: id, messages: submitted, model, withMemory, res } = options;
+  if (continuity?.version !== 1 || !id || withMemory === false) return callClaudeCodeProcess(options);
+  return withChatLock(id, async () => {
+    if (res.destroyed || res.writableEnded) return;
+    const messages = chatContinuity.restoreAttachments(id, submitted);
+    if (continuity.handoffArchive?.windowId && Array.isArray(continuity.handoffArchive.messages)) {
+      chatContinuity.importHistory(continuity.handoffArchive.windowId, continuity.handoffArchive.messages);
+    }
+    const history = messages.filter((m) => m.role !== 'system');
+    const system = messages.filter((m) => m.role === 'system').map((m) => partsToText(m.content)).join('\n');
+    const memories = await retrieveChatMemories(history, { context: { window_id: id } });
+    const context = {
+      memoryJar: String(continuity.memoryJar || ''), handoff: String(continuity.handoff || ''),
+      memories,
+    };
+    const plan = chatContinuity.plan({ id, system, model, messages: history, context,
+      requestId: continuity.requestId, tools: [MEMORY_MCP_TOOLS, Boolean(tangMemoryBridgeConfig()), options.thinking || 'medium', 'continuity-v1'] });
+    if (plan.replay) { send(res, { type: 'content', text: plan.replay }); return; }
+    chatContinuity.archive(id, messages, context);
+    console.log('[chat-continuity] mode=%s window=%s history=%d new=%d', plan.resume ? 'resume' : 'restore', id, history.length, plan.pending.length);
+    if (res.destroyed || res.writableEnded) return;
+    await callClaudeCodeProcess({ ...options, messages, continuityPlan: plan, onResult(result) {
+      if (result.success) {
+        chatContinuity.complete(id, plan, result);
+        const historyForArchive = isGroupChatSilence(id, result.output)
+          ? messages : [...messages, { role: 'assistant', content: result.output }];
+        chatContinuity.archive(id, historyForArchive, context);
+      } else chatContinuity.invalidate(id);
+    } });
+  });
+}
+
+async function callClaudeCodeProcess({ res, token, model, messages, stickerGallery, thinking, conversationId, withMemory = true, continuityPlan, onResult }) {
   let system = messages
     .filter((m) => m.role === 'system')
     .map((m) => partsToText(m.content))
@@ -1066,7 +1151,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
   let images = [];
   let imageMsgIdx = -1; // 图从哪条 user 消息里抽出来的,transcript 里给这条特别标记
   let checkedUserTurns = 0;
-  for (let i = messages.length - 1; i >= 0 && checkedUserTurns < 2; i--) {
+  for (let i = messages.length - 1; !continuityPlan && i >= 0 && checkedUserTurns < 2; i--) {
     if (messages[i].role !== 'user') continue;
     checkedUserTurns++;
     const got = extractImageBlocks(messages[i].content);
@@ -1085,7 +1170,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
   // prompt cache,连续几条聊天几乎免费——首次调用会算大约 20 张贴纸的 vision
   // token,之后 5 分钟内的每条对话都缓存命中。
   const stickerBlocks = [];
-  if (Array.isArray(stickerGallery) && stickerGallery.length) {
+  if (!continuityPlan && Array.isArray(stickerGallery) && stickerGallery.length) {
     stickerBlocks.push({ type: 'text', text: '【贴纸盒·每张贴纸和名字对齐,以后发 [贴纸:名字] 参考这个】' });
     for (const s of stickerGallery) {
       const parsed = parseDataUrl(s.dataUrl);
@@ -1104,7 +1189,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
   // 图片消息的处理:要真附上图的那条(imageMsgIdx)用 hasImagesAttached=true,
   // 图部分显示 (图片见下) 指向真图；其它历史图片消息(3+ 轮之前的老图不再附上)
   // 用默认 [表情包] 让模型知道那儿以前有过一张图,但不指望它真看到。
-  const transcript = messages
+  const transcript = continuityPlan ? '' : messages
     .map((m, idx) => ({ m, idx }))
     .filter(({ m }) => m.role !== 'system')
     .map(({ m, idx }) => `${speakerLabel(m)}：${partsToText(m.content, idx === imageMsgIdx)}`)
@@ -1114,10 +1199,14 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
   // 后台唤醒这种一句话的活儿传 memoryTools:false：不挂记忆工具，省得模型
   // 去翻库、每调一次工具就把整段上下文再算一遍钱。
   const mem = withMemory ? tangMemoryBridgeConfig() : null;
+  system += THINK_IN_CHINESE_RULE;
   if (mem) system += MEMORY_MCP_RULE;
+  if (continuityPlan) system += '\n\n【持续聊天】同名系统资料的新快照替代旧快照；保留人设、关系和话题连续性。需要更早聊天细节时调用 read_chat_history 回查原文。';
 
   const args = [
     '-p',
+    // Only load this request's MCP config, excluding global/project MCP servers.
+    '--strict-mcp-config',
     '--system-prompt', system || '你是予予。',
     '--model', model || PROVIDERS.claudecode.defaultModel,
     '--settings', '{"alwaysThinkingEnabled":true,"showThinkingSummaries":true}', // 强行打开思考 + 让前端把思考摘要渲染出来（Anthropic bug:对 4.7/4.8+OAuth 静默丢失，留着不会更糟）
@@ -1144,12 +1233,14 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
       '--permission-mode', 'dontAsk',
     );
   } else {
-    args.push('--tools', '', '--permission-mode', 'dontAsk');
+    args.push('--tools', '', '--mcp-config', '{"mcpServers":{}}', '--permission-mode', 'dontAsk');
   }
   // 有图或有贴纸盒预览就切到结构化输入(stdin 喂 JSON 而非纯文本),图才能当 content 块进去。
-  if (images.length || stickerBlocks.length) {
+  if (continuityPlan || images.length || stickerBlocks.length) {
     args.push('--input-format', 'stream-json');
   }
+  if (continuityPlan) args.push(continuityPlan.resume ? '--resume' : '--session-id', continuityPlan.sessionId,
+    '--setting-sources', '', '--disable-slash-commands');
 
   // 令牌被 Anthropic 收回了才会长这样：不是普通过期，是账号那边直接撤销了这个 OAuth 授权。
   // 这种情况下 CLI 自己内置的鉴权重试（实测会先 401 重试 ~10 次、耗时能到 2 分钟才死心，
@@ -1180,6 +1271,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
         delete childEnv.ANTHROPIC_API_KEY;
         delete childEnv.ANTHROPIC_AUTH_TOKEN;
         childEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
+        childEnv.TANG_MEMORY_WINDOW = conversationId || '';
         // MAX_THINKING_TOKENS 给个思考预算，家克才会"思考"、前端思考链才有内容。
         // 默认 1024(约等于 medium 档)——原来 2048(约等于 high) 老婆反馈烧订阅
         // 额度太快,Opus 4.7 又是家版最贵档。想再省可在 .env 设 512(low) 或 0(关);
@@ -1188,8 +1280,15 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
         const budgetMap = { low: '512', medium: '1024', high: '2048' };
         childEnv.MAX_THINKING_TOKENS =
           budgetMap[thinking] || process.env.MAX_THINKING_TOKENS || '1024';
-        child = spawn('claude', args, {
+        // Keep the Opus 5.5-compatible CLI local to this app; other services retain their CLI.
+        const localClaudeBin = join(dirname(fileURLToPath(import.meta.url)), '.runtime', 'claude-2.1.280');
+        const claudeBin = process.env.CODEANDPURRS_CLAUDE_BIN || (existsSync(localClaudeBin) ? localClaudeBin : 'claude');
+        if (claudeBin === localClaudeBin) childEnv.DISABLE_UPDATES = '1';
+        const chatCwd = process.env.CHAT_CONTINUITY_CWD || join(homedir(), '.local', 'share', 'codeandpurrs', 'chat-runtime');
+        if (continuityPlan) mkdirSync(chatCwd, { recursive: true, mode: 0o700 });
+        child = spawn(claudeBin, args, {
           env: childEnv,
+          ...(continuityPlan ? { cwd: chatCwd } : {}),
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -1208,6 +1307,18 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
       // 予予的真实回复直接发出去——这就是老婆截图里"401 顶着头像发出来"的真凶。
       let apiError = null;
       const toolCalls = [];
+      let output = '';
+      let finalResult = null;
+      const usageByMessage = new Map();
+      const emitContent = (text) => { output += text; gotText = true; send(res, { type: 'content', text }); };
+      const disconnect = () => { if (!res.writableEnded) child.kill('SIGINT'); };
+      res.once('close', disconnect);
+
+      // 同一个工具调用 / 结果可能被吐两次，按 id 只显示一次
+
+      const seenToolUseIds = new Set();
+
+      const seenToolResultIds = new Set();
 
       const handleLine = (line) => {
         const s = line.trim();
@@ -1223,8 +1334,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
           const ev = obj.event;
           if (ev?.type === 'content_block_delta') {
             if (ev.delta?.type === 'text_delta' && ev.delta.text) {
-              gotText = true;
-              send(res, { type: 'content', text: ev.delta.text });
+              emitContent(ev.delta.text);
             } else if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
               gotThinking = true;
               send(res, { type: 'reasoning', text: ev.delta.thinking });
@@ -1235,20 +1345,35 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
         // 兜底：有些版本不流式吐思考/正文，就从完整 assistant 消息里取——
         // 但认证失败也会包装成一条 assistant 消息(model:"<synthetic>" 或带 error 字段)，
         // 那是人话报错，不是模型真回复，不能当内容发出去。
+        if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+          for (const blk of obj.message.content) {
+            if (blk?.type === 'tool_result' && !seenToolResultIds.has(blk.tool_use_id)) {
+              seenToolResultIds.add(blk.tool_use_id);
+              send(res, { type: 'reasoning', text: blk.is_error ? '　✗ 没成功\n\n' : '　✓\n\n' });
+            }
+          }
+          return;
+        }
         if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
           if (obj.message?.model === '<synthetic>' || obj.error) {
             const text = obj.message.content.find((b) => b?.type === 'text')?.text;
             apiError = { message: text || obj.error, source: obj.error };
             return;
           }
+          if (obj.message.id && obj.message.usage) usageByMessage.set(obj.message.id, obj.message.usage);
           for (const blk of obj.message.content) {
-            if (blk?.type === 'tool_use' && blk.name) toolCalls.push(blk.name);
+            if (blk?.type === 'tool_use' && blk.name) {
+              toolCalls.push(blk.name);
+              if (!seenToolUseIds.has(blk.id)) {
+                seenToolUseIds.add(blk.id);
+                send(res, { type: 'reasoning', text: toolTraceLine(blk) });
+              }
+            }
             if (blk?.type === 'thinking' && blk.thinking && !gotThinking) {
               gotThinking = true;
               send(res, { type: 'reasoning', text: blk.thinking });
             } else if (blk?.type === 'text' && blk.text && !gotText) {
-              gotText = true;
-              send(res, { type: 'content', text: blk.text });
+              emitContent(blk.text);
             }
           }
           return;
@@ -1256,14 +1381,19 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
         // 最后兜底：用 result 文本——同样要排除 is_error，不然认证失败的报错文案
         // 会被当成正文发出去（subtype 这里仍然是 "success"，不能靠它判断，得看 is_error）。
         if (obj.type === 'result') {
-          logClaudeCodeUsage(model, obj, toolCalls);
+          finalResult = obj;
+          const runUsage = [...usageByMessage.values()].reduce((sum, u) => {
+            for (const k of ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']) sum[k] = (sum[k] || 0) + (u[k] || 0);
+            return sum;
+          }, {});
+          logClaudeCodeUsage(model, { ...obj, ...(usageByMessage.size ? { usage: runUsage } : {}),
+            ...(continuityPlan && typeof obj.total_cost_usd === 'number' ? { total_cost_usd: Math.max(0, obj.total_cost_usd - continuityPlan.previousCost) } : {}) }, toolCalls);
           if (obj.is_error) {
             apiError = { message: typeof obj.result === 'string' ? obj.result : '', status: obj.api_error_status };
             return;
           }
           if (!gotText && typeof obj.result === 'string' && obj.result) {
-            gotText = true;
-            send(res, { type: 'content', text: obj.result });
+            emitContent(obj.result);
           }
         }
       };
@@ -1282,11 +1412,16 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
       child.on('error', (err) => resolve({ spawnError: err }));
       child.on('close', (code) => {
         if (buf.trim()) handleLine(buf); // 收尾最后一行
-        resolve({ gotText, gotThinking, stderr, code, apiError });
+        res.off('close', disconnect);
+        resolve({ gotText, gotThinking, stderr, code, apiError, output,
+          success: code === 0 && finalResult && !finalResult.is_error && gotText,
+          sessionId: finalResult?.session_id, totalCost: finalResult?.total_cost_usd });
       });
 
       // 对话稿从 stdin 喂进去（避免超长命令行）
-      if (images.length || stickerBlocks.length) {
+      if (continuityPlan) {
+        child.stdin.write(`${JSON.stringify(buildChatInput(continuityPlan, extractImageBlocks))}\n`);
+      } else if (images.length || stickerBlocks.length) {
         // 结构化输入：一条 user 消息 = [贴纸盒预览]? + 对话稿 + [当前轮图片]?
         // 贴纸盒放最前面(稳定,命中 prompt cache),对话稿在中间(变化),当前轮图片
         // 在最后(仅出现在真发图那一轮)。措辞明确「下面这张图就是刚才(图片见下)标
@@ -1308,6 +1443,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
       } else {
         child.stdin.write(transcript);
       }
+      child.stdin.on('error', () => {});
       child.stdin.end();
     });
 
@@ -1327,7 +1463,7 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
   // 一个字都没吐、也不像是"令牌被收回"这种重试也没用的死局 → 自动重试一次，
   // 应付偶发的子进程/网络抖动，省得每次抖一下就要老婆手动重发。
   // 已经吐了字/思考链再重试会导致前端拿到两段拼在一起的内容，所以只在完全没输出时才重试。
-  if (!result.gotText && !result.gotThinking && !isAuthFailure(result)) {
+  if (!continuityPlan && !result.gotText && !result.gotThinking && !isAuthFailure(result)) {
     await new Promise((r) => setTimeout(r, 400));
     result = await runAttempt();
     if (result.spawnError) {
@@ -1342,6 +1478,20 @@ async function callClaudeCode({ res, token, model, messages, stickerGallery, thi
     }
   }
 
+  if (continuityPlan?.resume && !result.gotText && !result.gotThinking &&
+      /No conversation found|No session found|session[^\n]*(?:not found|does not exist)/i.test(`${result.stderr} ${result.apiError?.message || ''}`)) {
+    const flag = args.indexOf('--resume');
+    continuityPlan.resume = false;
+    continuityPlan.sessionId = randomUUID();
+    continuityPlan.pending = messages.filter((m) => m.role !== 'system');
+    continuityPlan.updates = continuityPlan.next.context;
+    args[flag] = '--session-id'; args[flag + 1] = continuityPlan.sessionId;
+    result = await runAttempt();
+  }
+  onResult?.(result);
+  if (continuityPlan && !result.success && result.gotText) {
+    send(res, { type: 'error', message: '这轮回复中断了，聊天原文已保留；请重试。' });
+  }
   if (!result.gotText) {
     if (isAuthFailure(result)) {
       send(res, {
@@ -1476,6 +1626,16 @@ const server = http.createServer(async (req, res) => {
   const isMurmursFlowers = req.url === '/api/murmurs/flowers' || req.url?.startsWith('/api/murmurs/flowers?');
   const requestUrl = new URL(req.url || '/', 'http://localhost');
   const requestPath = requestUrl.pathname;
+  const qiyueChat = requestPath === '/api/chat/qiyue';
+  if (qiyueChat && !isQiyueRequest(req)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: '请登录 CodeAndPurrs 后使用祁月栈。' }));
+    return;
+  }
+  if (requestPath === '/api/memory-jar' || requestPath.startsWith('/api/memory-jar/')) {
+    await handleMemoryJarRequest(req, res, requestUrl);
+    return;
+  }
   const isChatSaves = requestPath === '/api/chat-saves' || requestPath.startsWith('/api/chat-saves/');
   const isSpotify = requestPath === '/api/spotify' || requestPath.startsWith('/api/spotify/');
 
@@ -1953,20 +2113,29 @@ const server = http.createServer(async (req, res) => {
   const provider = PROVIDERS[body.provider] ? body.provider : 'deepseek';
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const model = typeof body.model === 'string' ? body.model : undefined;
+  const isOpenAISol = provider === 'openai' && (model === 'gpt-6.2-sol' || model === 'gpt-5.6-sol');
+  if (qiyueChat && (provider !== 'openai' || !isQiyueModel(model))) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: '祁月栈只在 GPT 聊天中可用。' }));
+    return;
+  }
   const key = PROVIDERS[provider].key();
   const stickerGallery = Array.isArray(body.stickerGallery) ? body.stickerGallery : [];
   const thinking = ['low', 'medium', 'high'].includes(body.thinking) ? body.thinking : undefined;
   const withMemory = body.memoryTools !== false;
   startSSE(res);
   try {
-    if (!key) {
+    if ((isOpenAISol || qiyueChat) && !key) {
+      send(res, { type: 'error', message: 'Sol 模型需要服务器上的 OPENAI_API_KEY 才能回复。' });
+    } else if (!key) {
       await callMock({ res, provider, messages });
     } else if (provider === 'gemini') {
       await callGemini({ res, key, model, messages });
     } else if (provider === 'anthropic') {
       await callAnthropic({ res, key, model, messages });
     } else if (provider === 'claudecode') {
-      await callClaudeCode({ res, token: key, model, messages, stickerGallery, thinking, withMemory });
+      await callClaudeCode({ res, token: key, model, messages, stickerGallery, thinking, withMemory,
+        conversationId: body.conversationId, continuity: body.continuity });
     } else if (provider === 'codexcli') {
       await callCodexCli({ res, model, messages });
     } else {
@@ -1985,6 +2154,8 @@ const server = http.createServer(async (req, res) => {
         messages,
         label: provider === 'openai' ? 'OpenAI' : 'DeepSeek',
         vision: provider === 'openai',
+        sampling: isOpenAISol ? { reasoning_effort: 'high' } : undefined,
+        qiyue: qiyueChat ? createQiyueSession({ model, messages, conversationId: body.conversationId, allowWrite: body.qiyueWrite !== false }) : undefined,
       });
     }
     send(res, { type: 'done' });

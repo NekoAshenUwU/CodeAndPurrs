@@ -24,6 +24,8 @@ export type SpotifyAIPlayResult = {
   ok: true;
   device: { id: string; name: string; type: string };
   tracks: SpotifyTrack[];
+  mode?: 'queued' | 'queue-pending' | 'play';
+  warning?: string;
 };
 
 export type SpotifyPlayback = {

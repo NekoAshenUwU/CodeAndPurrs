@@ -3,11 +3,20 @@
 // 127.0.0.1:8890 的 internal 白名单接口，所以全程没有浏览器 OAuth/callback。
 
 import readline from 'node:readline';
+import { ChatContinuityStore } from './chatContinuity.mjs';
 
 const BASE = String(process.env.TANG_MCP_BASE_URL || 'http://127.0.0.1:8890').replace(/\/$/, '');
 const KEY = String(process.env.TANG_INTERNAL_KEY || '').trim();
 
 const tools = [
+  {
+    name: 'read_chat_history',
+    description: '回查呼噜频道已保存的聊天原文。默认当前窗口，可按接续资料里的窗口编号查旧窗；支持关键词及 before 索引翻页。返回的是原文，不能把摘要冒充逐字引用。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      window_id: { type: 'string' }, query: { type: 'string' },
+      limit: { type: 'integer', minimum: 1, maximum: 50 }, before: { type: 'integer', minimum: 0 },
+    } },
+  },
   {
     name: 'list_memories',
     description: '读取或搜索棠予酿长期记忆。query 为空时返回最新/最重要的一批；有关键词时只返回标题或正文命中的记录。',
@@ -96,6 +105,11 @@ function searchableText(row) {
 }
 
 async function callTool(name, args = {}) {
+  if (name === 'read_chat_history') {
+    const windowId = args.window_id || process.env.TANG_MEMORY_WINDOW;
+    if (!windowId) throw new Error('请提供要回查的聊天窗口编号');
+    return textResult(new ChatContinuityStore().readHistory(windowId, args.query, args.limit, args.before));
+  }
   if (name === 'list_memories') {
     const limit = Math.max(1, Math.min(200, Number(args.limit) || 40));
     const rows = await tang(`/internal/diary/list?limit=${limit}`);

@@ -22,6 +22,8 @@ export const MODELS: ModelInfo[] = [
   // 家版 Codex：走 VPS 上登录好的 Codex CLI（ChatGPT Plus/Pro 订阅额度，不走 OpenAI API key）。
   { id: 'codex-5-5t', brand: 'Codex', label: 'Codex 5.5T', provider: 'codexcli', model: 'gpt-5.5' },
   { id: 'gpt-4o', brand: 'GPT', label: 'GPT-4o', provider: 'openai', model: 'gpt-4o' },
+  { id: 'gpt-6.2-sol', brand: 'GPT', label: 'GPT-6.2 Sol', provider: 'openai', model: 'gpt-6.2-sol' },
+  { id: 'gpt-5.6-sol', brand: 'GPT', label: 'GPT-5.6 Sol', provider: 'openai', model: 'gpt-5.6-sol' },
   { id: 'o3', brand: 'GPT', label: 'o3（推理）', provider: 'openai', model: 'o3' },
   { id: 'claude-sonnet-4-6', brand: 'Claude', label: 'Sonnet 4.6', provider: 'anthropic', model: 'claude-sonnet-4-6' },
   { id: 'claude-opus-4-6', brand: 'Claude', label: 'Opus 4.6', provider: 'anthropic', model: 'claude-opus-4-6' },

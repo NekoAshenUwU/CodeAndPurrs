@@ -98,6 +98,12 @@ sudo certbot --nginx -d nekopurrs.uk -d www.nekopurrs.uk -d api.nekopurrs.uk
 
 ---
 
+## 呼噜频道 · 多人房
+
+多人房使用 Node.js 22.13 以上版本。Ashen 使用 `OPENAI_API_KEY`，Veyron 使用 `CLAUDE_CODE_OAUTH_TOKEN` 和支持所选模型的 Claude Code CLI。可用 `CODEANDPURRS_CLAUDE_BIN` 指定 CLI 路径。
+
+祁月栈的 `/api/chat/qiyue` 必须通过站点的身份验证后转发到本机聊天代理。在反向代理私有配置中覆盖 `X-CodeAndPurrs-Qiyue`，其值与后端 `CCP_QIYUE_GATEWAY_FILE`（默认 `/etc/codeandpurrs/qiyue-gateway.key`）中的 64 位十六进制密钥一致。通过 `CCP_QIYUE_MCP_URL` 配置 MCP 地址，通过 `CCP_QIYUE_CORE_ENV` 指定包含 `ASHEN_MCP_STATIC_TOKEN` 的私有配置文件。
+
 ## 以后更新网站（改了代码 / 拉了新分支）
 
 ```bash

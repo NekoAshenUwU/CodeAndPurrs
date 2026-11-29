@@ -9,6 +9,8 @@ export type ContentPart =
   | { type: 'image_url'; image_url: { url: string } };
 
 export type ChatMessage = {
+  id?: string;
+  screenBase?: string | ContentPart[];
   role: ChatRole;
   content: string | ContentPart[];
 };
@@ -40,18 +42,22 @@ export type StreamOptions = {
   stickerGallery?: StickerGalleryEntry[];
   thinking?: ThinkingBudget;
   conversationId?: string;
+  qiyue?: boolean;
+  qiyueWrite?: boolean;
+  continuity?: { version: 1; requestId: string; memoryJar: string; handoff: string; handoffArchive?: { windowId: string; messages: ChatMessage[] } };
   // false = 这次不挂棠予酿记忆工具（只对 claudecode 生效），一次性小活儿用。
   memoryTools?: boolean;
 };
 
 // 发起一次流式对话。后端用 SSE 推回 reasoning / content / error / done 四种事件。
 export async function streamChat(
-  { provider, messages, model, signal, stickerGallery, thinking, conversationId, memoryTools }: StreamOptions,
+  { provider, messages, model, signal, stickerGallery, thinking, conversationId, memoryTools, continuity, qiyue, qiyueWrite }: StreamOptions,
   handlers: StreamHandlers,
 ): Promise<void> {
   let response: Response;
   try {
-    response = await fetch('/api/chat', {
+    const endpoint = qiyue && provider === 'openai' ? '/api/chat/qiyue' : '/api/chat';
+    response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -61,7 +67,9 @@ export async function streamChat(
         stickerGallery,
         thinking,
         conversationId,
+        continuity,
         memoryTools,
+        qiyueWrite,
       }),
       signal,
     });
