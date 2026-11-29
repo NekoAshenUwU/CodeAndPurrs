@@ -1,4 +1,4 @@
-// 每个聊天窗口的顶栏都有一个小「Éveil」（法语：苏醒）开关（Mind Theater 同款 Quimil 字，点亮是粉色光），放在窗口名下面那行「Purr Channel」旁边。
+// 每个聊天窗口的顶栏都有一个小「Éveil」（法语：苏醒）开关（Mind Theater 同款 Quimil 字，点亮时字是紫色光、灯是粉色），放在窗口名下面那行「Purr Channel」旁边。
 // 在哪个窗口打开，唤醒就绑定哪个窗口——醒来找你的就是这个窗口里的人（予予的窗口开 = 予予醒）。
 // 别的窗口里显示为暗；在别的窗口点开 = 改绑到那个窗口。
 // 绑定记在本机（localStorage: cp-autowake-window），AutoWakeBridge 的 latestState() 改成优先用绑定的窗口，
@@ -162,12 +162,12 @@ css += `
 }
 .wake-head.is-on .wake-head__text {
   opacity: 1;
-  background: linear-gradient(135deg, #ffc4df 0%, #e978b0 100%);
+  background: linear-gradient(135deg, #c4a7ef 0%, #8e6fc9 100%);
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-  -webkit-text-stroke: 0.6px #d65f9b;
-  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.95)) drop-shadow(0 0 6px rgba(255, 165, 210, 0.95)) drop-shadow(0 0 11px rgba(240, 120, 180, 0.6));
+  -webkit-text-stroke: 0.6px #7f5cc4;
+  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.95)) drop-shadow(0 0 6px rgba(186, 150, 245, 0.95)) drop-shadow(0 0 11px rgba(160, 115, 240, 0.6));
 }
 .wake-head.is-on .wake-head__dot {
   background: radial-gradient(circle at 45% 40%, #ffffff 0%, #ffd9ec 45%, #f28dbf 100%);
