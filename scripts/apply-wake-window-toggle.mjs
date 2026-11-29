@@ -1,4 +1,4 @@
-// 每个聊天窗口的顶栏都有一个小「Wake」开关（Mind Theater 同款 Quimil 字 + 薰衣草光），放在窗口名下面那行「Purr Channel」旁边。
+// 每个聊天窗口的顶栏都有一个小「Éveil」（法语：苏醒）开关（Mind Theater 同款 Quimil 字，点亮是粉色光），放在窗口名下面那行「Purr Channel」旁边。
 // 在哪个窗口打开，唤醒就绑定哪个窗口——醒来找你的就是这个窗口里的人（予予的窗口开 = 予予醒）。
 // 别的窗口里显示为暗；在别的窗口点开 = 改绑到那个窗口。
 // 绑定记在本机（localStorage: cp-autowake-window），AutoWakeBridge 的 latestState() 改成优先用绑定的窗口，
@@ -110,7 +110,7 @@ export function WakeHeadToggle({ windowId }: { windowId: string }) {
       title={on ? '自动唤醒：开，由这个窗口醒来（点一下关）' : '自动唤醒：点一下，让这个窗口醒来找你'}
     >
       <span className="wake-head__dot" aria-hidden="true" />
-      <span className="wake-head__text">Wake</span>
+      <span className="wake-head__text">Éveil</span>
       {tip ? <span className="wake-head__tip" role="status">{tip}</span> : null}
     </button>
   );
@@ -158,26 +158,26 @@ css += `
 }
 .wake-head.is-on {
   background: rgba(255, 255, 255, 0.42);
-  box-shadow: 0 0 12px rgba(186, 150, 245, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 12px rgba(255, 160, 205, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 .wake-head.is-on .wake-head__text {
   opacity: 1;
-  background: linear-gradient(135deg, #c4a7ef 0%, #8e6fc9 100%);
+  background: linear-gradient(135deg, #ffc4df 0%, #e978b0 100%);
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
-  -webkit-text-stroke: 0.6px #7f5cc4;
-  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.95)) drop-shadow(0 0 6px rgba(186, 150, 245, 0.95)) drop-shadow(0 0 11px rgba(160, 115, 240, 0.6));
+  -webkit-text-stroke: 0.6px #d65f9b;
+  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.95)) drop-shadow(0 0 6px rgba(255, 165, 210, 0.95)) drop-shadow(0 0 11px rgba(240, 120, 180, 0.6));
 }
 .wake-head.is-on .wake-head__dot {
-  background: radial-gradient(circle at 45% 40%, #ffffff 0%, #e6d6ff 45%, #b28cf2 100%);
-  box-shadow: 0 0 4px 1px rgba(255, 255, 255, 0.9), 0 0 9px 3px rgba(196, 160, 255, 0.75);
+  background: radial-gradient(circle at 45% 40%, #ffffff 0%, #ffd9ec 45%, #f28dbf 100%);
+  box-shadow: 0 0 4px 1px rgba(255, 255, 255, 0.9), 0 0 9px 3px rgba(255, 160, 205, 0.8);
   animation: wake-head-breathe 2.8s ease-in-out infinite;
 }
 .wake-head.is-busy { opacity: 0.6; }
 @keyframes wake-head-breathe {
-  0%, 100% { box-shadow: 0 0 4px 1px rgba(255,255,255,0.9), 0 0 9px 3px rgba(196,160,255,0.75); }
-  50%      { box-shadow: 0 0 5px 2px rgba(255,255,255,1),   0 0 13px 5px rgba(196,160,255,0.9); }
+  0%, 100% { box-shadow: 0 0 4px 1px rgba(255,255,255,0.9), 0 0 9px 3px rgba(255,160,205,0.8); }
+  50%      { box-shadow: 0 0 5px 2px rgba(255,255,255,1),   0 0 13px 5px rgba(255,160,205,0.95); }
 }
 @media (prefers-reduced-motion: reduce) { .wake-head.is-on .wake-head__dot { animation: none; } }
 .wake-head__tip {
